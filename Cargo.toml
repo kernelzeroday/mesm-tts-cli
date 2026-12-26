@@ -1,0 +1,26 @@
+[package]
+name = "mesm-tts"
+version = "0.1.0"
+edition = "2021"
+description = "Tiny Kokoro-distilled TTS (mesm-tts v4, Heart voice) with the model embedded in the binary. EPUB/text to MP3, or play via mpv."
+license = "Apache-2.0"
+
+[[bin]]
+name = "mesm-tts"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasmtime = "42"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rump3 = "0.1"
+fancy-regex = "0.19"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
