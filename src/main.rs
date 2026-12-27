@@ -8,14 +8,18 @@ use inputs::{load_chapters, select_chapter};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-static PDN_BYTES: &[u8] = include_bytes!("assets/v4.pdn");
+static V3_PDN: &[u8] = include_bytes!("assets/v3.pdn");
+static V4_PDN: &[u8] = include_bytes!("assets/v4.pdn");
 static WASM_BYTES: &[u8] = include_bytes!("assets/pdn.wasm");
 static PLX2_BYTES: &[u8] = include_bytes!("assets/us.plx2");
 static TOKENIZER_JSON: &str = include_str!("assets/tokenizer.json");
 
 #[derive(Parser)]
-#[command(name = "mesm-tts", version, about = "Tiny Kokoro-distilled TTS (mesm-tts v4, Heart). Model embedded. Text/EPUB -> MP3 or play via mpv.")]
+#[command(name = "mesm-tts", version, about = "Tiny Kokoro-distilled TTS (mesm-tts v3/v4, Heart). Models embedded. Text/EPUB -> MP3 or play via mpv.")]
 struct Cli {
+    /// Voice model: v3 sounds slightly more natural, v4 is smaller and faster.
+    #[arg(long, value_enum, default_value = "v4", global = true)]
+    model: Model,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -58,6 +62,21 @@ enum Cmd {
     },
     /// List chapters in an EPUB.
     List { path: PathBuf },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Model {
+    V3,
+    V4,
+}
+
+impl Model {
+    fn pdn(self) -> &'static [u8] {
+        match self {
+            Model::V3 => V3_PDN,
+            Model::V4 => V4_PDN,
+        }
+    }
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -140,11 +159,12 @@ fn split_phonemes(ps: &str, limit: usize) -> Vec<String> {
 
 fn synth_text(
     text: &str,
+    model: Model,
     speed: f32,
 ) -> anyhow::Result<Vec<f32>> {
     let lex = lexicon::Plx2Lex::parse(PLX2_BYTES)?;
     let g2p = g2p::G2P::new(&lex, TOKENIZER_JSON)?;
-    let mut engine = pdn::Pdn::new(PDN_BYTES, WASM_BYTES)?;
+    let mut engine = pdn::Pdn::new(model.pdn(), WASM_BYTES)?;
     let mut parts: Vec<Vec<f32>> = Vec::new();
     for sentence in split_sentences(text) {
         let ps = g2p.g2p(&sentence);
@@ -208,8 +228,8 @@ fn write_mp3(path: &Path, y: &[f32]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn synth_to_file(text: &str, speed: f32, path: &Path, format: Format) -> anyhow::Result<()> {
-    let y = synth_text(text, speed)?;
+fn synth_to_file(text: &str, model: Model, speed: f32, path: &Path, format: Format) -> anyhow::Result<()> {
+    let y = synth_text(text, model, speed)?;
     match format {
         Format::Wav => write_wav(path, &y),
         Format::Mp3 => write_mp3(path, &y),
@@ -248,6 +268,7 @@ fn resolve_text_for_file(path: &Path, chapter: Option<&str>) -> anyhow::Result<S
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let model = cli.model;
     match cli.cmd {
         Cmd::Text { text, output, format, play, speed } => {
             if play {
@@ -259,13 +280,13 @@ fn main() -> anyhow::Result<()> {
                         Format::Wav => "wav",
                     }
                 ));
-                synth_to_file(&text, speed, &tmp, format)?;
+                synth_to_file(&text, model, speed, &tmp, format)?;
                 let r = play_file(&tmp);
                 let _ = std::fs::remove_file(&tmp);
                 r?;
             } else {
                 let out = output.unwrap_or_else(|| PathBuf::from("speech.mp3"));
-                synth_to_file(&text, speed, &out, format)?;
+                synth_to_file(&text, model, speed, &out, format)?;
                 println!("{}", out.display());
             }
             Ok(())
@@ -281,13 +302,13 @@ fn main() -> anyhow::Result<()> {
                         Format::Wav => "wav",
                     }
                 ));
-                synth_to_file(&text, speed, &tmp, format)?;
+                synth_to_file(&text, model, speed, &tmp, format)?;
                 let r = play_file(&tmp);
                 let _ = std::fs::remove_file(&tmp);
                 r?;
             } else {
                 let out = output.unwrap_or_else(|| default_output(&path, format));
-                synth_to_file(&text, speed, &out, format)?;
+                synth_to_file(&text, model, speed, &out, format)?;
                 println!("{}", out.display());
             }
             Ok(())
@@ -295,7 +316,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Play { path, speed, chapter } => {
             let text = resolve_text_for_file(&path, chapter.as_deref())?;
             let tmp = std::env::temp_dir().join(format!("mesm-tts-{}.mp3", std::process::id()));
-            synth_to_file(&text, speed, &tmp, Format::Mp3)?;
+            synth_to_file(&text, model, speed, &tmp, Format::Mp3)?;
             let r = play_file(&tmp);
             let _ = std::fs::remove_file(&tmp);
             r

@@ -1,8 +1,8 @@
 [package]
 name = "mesm-tts"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Tiny Kokoro-distilled TTS (mesm-tts v4, Heart voice) with the model embedded in the binary. EPUB/text to MP3, or play via mpv."
+description = "Tiny Kokoro-distilled TTS (mesm-tts v3/v4, Heart voice) with the models embedded in the binary. EPUB/text to MP3, or play via mpv."
 license = "Apache-2.0"
 
 [[bin]]

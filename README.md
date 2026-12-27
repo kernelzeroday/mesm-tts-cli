@@ -1,8 +1,8 @@
 # mesm-tts
 
-Tiny Kokoro-distilled TTS with the model embedded in the binary.
+Tiny Kokoro-distilled TTS with the models embedded in the binary.
 
-- Model: [mesm-tts v4](https://huggingface.co/mesmertech/mesm-tts) `heart` voice — 565 KB `.pdn` model + 209 KB WASM engine, both baked into the executable via `include_bytes!`. No Python, Node, or external model files needed.
+- Models: [mesm-tts](https://huggingface.co/mesmertech/mesm-tts) `heart` voice, v4 (578 KB, default, fastest) and v3 (930 KB, slightly more natural), plus a 209 KB WASM engine, all baked into the executable via `include_bytes!`. No Python, Node, or external model files needed.
 - Runtime: Rust + Wasmtime for the `pdn` WASM engine, pure-Rust MP3 encoding (`rump3`), and a Rust port of the misaki-lite/PLX2 G2P frontend.
 - Playback: `mpv` (only external dependency, and only for `play`).
 
@@ -29,7 +29,7 @@ mesm-tts play notes.txt
 mesm-tts list book.epub
 ```
 
-Options: `--format mp3|wav` (default `mp3`), `--speed <float>` (default `1.0`).
+Options: `--model v3|v4` (default `v4`), `--format mp3|wav` (default `mp3`), `--speed <float>` (default `1.0`).
 
 ## Build
 
