@@ -1,4 +1,5 @@
 // Port of mesm-tts web/v3/frontend/plx2.mjs (CompactG2P + Plx2Lex), pure Rust, no WASM.
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
@@ -30,6 +31,79 @@ fn erf(x: f32) -> f32 {
 }
 fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + erf(x * 0.7071067811865475))
+}
+
+/// out = w * x + bias, with `w` row-major. Each row is summed in `L` interleaved
+/// lanes (bias in lane 0), so results match the reference JS bit for bit while
+/// still vectorising. Four rows run at once to keep the FP units busy.
+#[inline]
+fn matvec<const L: usize>(w: &[f32], x: &[f32], bias: &[f32], out: &mut [f32]) {
+    fn finish<const L: usize>(s: &[f32; L]) -> f32 {
+        if L == 4 {
+            (s[0] + s[1]) + (s[2] + s[3])
+        } else {
+            s.iter().skip(1).fold(s[0], |a, b| a + b)
+        }
+    }
+    let n = x.len();
+    let rows = out.len();
+    debug_assert!(n % L == 0 && w.len() >= rows * n && bias.len() >= rows);
+    let mut r = 0;
+    while r + 4 <= rows {
+        let (w0, rest) = w[r * n..(r + 4) * n].split_at(n);
+        let (w1, rest) = rest.split_at(n);
+        let (w2, w3) = rest.split_at(n);
+        let mut s = [[0f32; L]; 4];
+        for k in 0..4 {
+            s[k][0] = bias[r + k];
+        }
+        for ((((x, a), b), c), d) in x
+            .chunks_exact(L)
+            .zip(w0.chunks_exact(L))
+            .zip(w1.chunks_exact(L))
+            .zip(w2.chunks_exact(L))
+            .zip(w3.chunks_exact(L))
+        {
+            for i in 0..L {
+                s[0][i] += x[i] * a[i];
+            }
+            for i in 0..L {
+                s[1][i] += x[i] * b[i];
+            }
+            for i in 0..L {
+                s[2][i] += x[i] * c[i];
+            }
+            for i in 0..L {
+                s[3][i] += x[i] * d[i];
+            }
+        }
+        for k in 0..4 {
+            out[r + k] = finish(&s[k]);
+        }
+        r += 4;
+    }
+    while r < rows {
+        let mut s = [0f32; L];
+        s[0] = bias[r];
+        for (x, a) in x.chunks_exact(L).zip(w[r * n..(r + 1) * n].chunks_exact(L)) {
+            for i in 0..L {
+                s[i] += x[i] * a[i];
+            }
+        }
+        out[r] = finish(&s);
+        r += 1;
+    }
+}
+
+/// Transpose the trailing two axes of `[outer][n][k]` into `[outer][k][n]`.
+fn swap_inner(w: &[f32], n: usize, k: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(w.len());
+    for block in w.chunks_exact(n * k) {
+        for j in 0..k {
+            out.extend((0..n).map(|i| block[i * k + j]));
+        }
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -98,40 +172,24 @@ impl CompactG2P {
             e[tidx * d..(tidx + 1) * d].copy_from_slice(&self.emb[id * d..(id + 1) * d]);
         }
         let mut h = vec![0f32; t * d];
+        let mut ctx = vec![0f32; 3 * d];
+        let mut up = vec![0f32; d2];
         for tidx in 0..l {
-            for oc in 0..d2 {
-                let mut s0 = self.upb[oc];
-                let mut s1 = 0.0f32;
-                let row = oc * 3 * d;
-                if tidx > 0 {
-                    let mut wi = row;
-                    for ic in (0..d).step_by(2) {
-                        s0 += e[(tidx - 1) * d + ic] * self.upw[wi];
-                        s1 += e[(tidx - 1) * d + ic + 1] * self.upw[wi + 3];
-                        wi += 6;
-                    }
+            // previous, current and next character embeddings (zero past the ends)
+            for (k, c) in ctx.chunks_exact_mut(d).enumerate() {
+                match (tidx + k).checked_sub(1).filter(|&i| i < l) {
+                    Some(i) => c.copy_from_slice(&e[i * d..(i + 1) * d]),
+                    None => c.fill(0.0),
                 }
-                {
-                    let mut wi = row + 1;
-                    for ic in (0..d).step_by(2) {
-                        s0 += e[tidx * d + ic] * self.upw[wi];
-                        s1 += e[tidx * d + ic + 1] * self.upw[wi + 3];
-                        wi += 6;
-                    }
-                }
-                if tidx + 1 < l {
-                    let mut wi = row + 2;
-                    for ic in (0..d).step_by(2) {
-                        s0 += e[(tidx + 1) * d + ic] * self.upw[wi];
-                        s1 += e[(tidx + 1) * d + ic + 1] * self.upw[wi + 3];
-                        wi += 6;
-                    }
-                }
-                h[(2 * tidx + (oc & 1)) * d + (oc >> 1)] = gelu(s0 + s1);
+            }
+            matvec::<2>(&self.upw, &ctx, &self.upb, &mut up);
+            for (oc, &v) in up.iter().enumerate() {
+                h[(2 * tidx + (oc & 1)) * d + (oc >> 1)] = gelu(v);
             }
         }
         let mut dw_out = vec![0f32; t * d];
         let mut mid = vec![0f32; d2];
+        let mut proj = vec![0f32; d];
         for (bi, b) in self.blks.iter().enumerate() {
             let dil = if self.dil_mode {
                 1usize << (bi % 3)
@@ -141,31 +199,17 @@ impl CompactG2P {
                 1
             };
             for tidx in 0..t {
-                let off = tidx * d;
-                for c in 0..d {
-                    let mut s = b.dwb[c];
-                    let w0 = c * 5;
-                    let mut ti = tidx as i32 - 2 * dil as i32;
-                    if ti >= 0 && (ti as usize) < t {
-                        s += h[ti as usize * d + c] * b.dww[w0];
+                let row = &mut dw_out[tidx * d..(tidx + 1) * d];
+                row.copy_from_slice(&b.dwb[..d]);
+                for k in 0..5 {
+                    let Some(ti) = (tidx + k * dil).checked_sub(2 * dil).filter(|&i| i < t) else {
+                        continue;
+                    };
+                    let src = &h[ti * d..(ti + 1) * d];
+                    let w = &b.dww[k * d..(k + 1) * d];
+                    for ((s, x), w) in row.iter_mut().zip(src).zip(w) {
+                        *s += x * w;
                     }
-                    ti += dil as i32;
-                    if ti >= 0 && (ti as usize) < t {
-                        s += h[ti as usize * d + c] * b.dww[w0 + 1];
-                    }
-                    ti += dil as i32;
-                    if ti >= 0 && (ti as usize) < t {
-                        s += h[ti as usize * d + c] * b.dww[w0 + 2];
-                    }
-                    ti += dil as i32;
-                    if ti >= 0 && (ti as usize) < t {
-                        s += h[ti as usize * d + c] * b.dww[w0 + 3];
-                    }
-                    ti += dil as i32;
-                    if ti >= 0 && (ti as usize) < t {
-                        s += h[ti as usize * d + c] * b.dww[w0 + 4];
-                    }
-                    dw_out[off + c] = s;
                 }
             }
             for tidx in 0..t {
@@ -176,38 +220,19 @@ impl CompactG2P {
                 for c in 0..d {
                     dw_out[off + c] = (dw_out[off + c] - mu) * rs * b.lng[c] + b.lnb[c];
                 }
-                for o in 0..d2 {
-                    let mut s0 = b.pw1b[o];
-                    let mut s1 = 0.0f32;
-                    let mut s2 = 0.0f32;
-                    let mut s3 = 0.0f32;
-                    let r = o * d;
-                    for c in (0..d).step_by(4) {
-                        s0 += dw_out[off + c] * b.pw1w[r + c];
-                        s1 += dw_out[off + c + 1] * b.pw1w[r + c + 1];
-                        s2 += dw_out[off + c + 2] * b.pw1w[r + c + 2];
-                        s3 += dw_out[off + c + 3] * b.pw1w[r + c + 3];
-                    }
-                    mid[o] = gelu((s0 + s1) + (s2 + s3));
+                matvec::<4>(&b.pw1w, &dw_out[off..off + d], &b.pw1b, &mut mid);
+                for m in &mut mid {
+                    *m = gelu(*m);
                 }
-                for o in 0..d {
-                    let mut s0 = b.pw2b[o];
-                    let mut s1 = 0.0f32;
-                    let mut s2 = 0.0f32;
-                    let mut s3 = 0.0f32;
-                    let r = o * d2;
-                    for c in (0..d2).step_by(4) {
-                        s0 += mid[c] * b.pw2w[r + c];
-                        s1 += mid[c + 1] * b.pw2w[r + c + 1];
-                        s2 += mid[c + 2] * b.pw2w[r + c + 2];
-                        s3 += mid[c + 3] * b.pw2w[r + c + 3];
-                    }
-                    h[off + o] += (s0 + s1) + (s2 + s3);
+                matvec::<4>(&b.pw2w, &mid, &b.pw2b, &mut proj);
+                for (h, p) in h[off..off + d].iter_mut().zip(&proj) {
+                    *h += p;
                 }
             }
         }
         let v = self.phons.len() + 1;
         let mut tmp = vec![0f32; d];
+        let mut logits = vec![0f32; v];
         let mut prev = 0usize;
         let mut out = String::new();
         for tidx in 0..t {
@@ -220,19 +245,8 @@ impl CompactG2P {
             }
             let mut best_i = 0usize;
             let mut best_v = -1e30f32;
-            for vdx in 0..v {
-                let mut s0 = self.outb[vdx];
-                let mut s1 = 0.0f32;
-                let mut s2 = 0.0f32;
-                let mut s3 = 0.0f32;
-                let r = vdx * d;
-                for c in (0..d).step_by(4) {
-                    s0 += tmp[c] * self.outw[r + c];
-                    s1 += tmp[c + 1] * self.outw[r + c + 1];
-                    s2 += tmp[c + 2] * self.outw[r + c + 2];
-                    s3 += tmp[c + 3] * self.outw[r + c + 3];
-                }
-                let s = (s0 + s1) + (s2 + s3);
+            matvec::<4>(&self.outw, &tmp, &self.outb, &mut logits);
+            for (vdx, &s) in logits.iter().enumerate() {
                 if s > best_v {
                     best_v = s;
                     best_i = vdx;
@@ -268,6 +282,9 @@ pub struct Plx2Lex {
     jsons: Vec<String>,
     nn: CompactG2P,
     lo_cap: bool,
+    // Lookups and predictions are pure, and prose repeats words constantly.
+    exact_cache: RefCell<HashMap<String, Option<LexValue>>>,
+    nn_cache: RefCell<HashMap<String, Option<String>>>,
 }
 
 impl Plx2Lex {
@@ -417,6 +434,11 @@ impl Plx2Lex {
                 }
             }
         }
+        // Put each kernel tap's weights side by side so the inner loops are contiguous.
+        let upw = swap_inner(&upw, d, 3);
+        for b in &mut blks {
+            b.dww = swap_inner(&b.dww, d, 5);
+        }
         Ok(Plx2Lex {
             n,
             alpha,
@@ -448,6 +470,8 @@ impl Plx2Lex {
                 dil_mode,
             },
             lo_cap,
+            exact_cache: RefCell::default(),
+            nn_cache: RefCell::default(),
         })
     }
 
@@ -499,6 +523,15 @@ impl Plx2Lex {
     }
 
     pub fn raw_exact(&self, w: &str) -> Option<LexValue> {
+        if let Some(hit) = self.exact_cache.borrow().get(w) {
+            return hit.clone();
+        }
+        let v = self.raw_exact_uncached(w);
+        self.exact_cache.borrow_mut().insert(w.to_string(), v.clone());
+        v
+    }
+
+    fn raw_exact_uncached(&self, w: &str) -> Option<LexValue> {
         let wl = w.to_lowercase();
         let mut lo = 0isize;
         let mut hi = self.head_lo.len() as isize - 1;
@@ -581,7 +614,12 @@ impl Plx2Lex {
         } else {
             w.to_string()
         };
-        self.nn.predict(&key)
+        if let Some(hit) = self.nn_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let v = self.nn.predict(&key);
+        self.nn_cache.borrow_mut().insert(key, v.clone());
+        v
     }
 
     pub fn get(&self, w: &str) -> Option<LexValue> {

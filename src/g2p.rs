@@ -28,6 +28,8 @@ static SUB_RE: LazyLock<fancy_regex::Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static DOTTED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[A-Za-z]{1,2}\.)+[A-Za-z]{1,2}$").unwrap());
 fn sub_re() -> &'static fancy_regex::Regex {
     &SUB_RE
 }
@@ -781,7 +783,7 @@ impl<'a> G2P<'a> {
             while !rest.is_empty() && "\"”)]}.,;:!?…".contains(rest[rest.len() - 1]) {
                 let l = rest[rest.len() - 1];
                 if l == '.'
-                    && (regex::Regex::new(r"^(?:[A-Za-z]{1,2}\.)+[A-Za-z]{1,2}$").unwrap().is_match(
+                    && (DOTTED_RE.is_match(
                         &rest[..rest.len() - 1].iter().collect::<String>(),
                     ) || rest[..rest.len() - 1]
                         .iter()

@@ -10,7 +10,7 @@ use std::process::Command;
 
 static V3_PDN: &[u8] = include_bytes!("assets/v3.pdn");
 static V4_PDN: &[u8] = include_bytes!("assets/v4.pdn");
-static WASM_BYTES: &[u8] = include_bytes!("assets/pdn.wasm");
+static WASM_BYTES: &[u8] = include_bytes!("assets/pdn_r.wasm");
 static PLX2_BYTES: &[u8] = include_bytes!("assets/us.plx2");
 static TOKENIZER_JSON: &str = include_str!("assets/tokenizer.json");
 

@@ -2,7 +2,7 @@
 
 Tiny Kokoro-distilled TTS with the models embedded in the binary.
 
-- Models: [mesm-tts](https://huggingface.co/mesmertech/mesm-tts) `heart` voice, v4 (578 KB, default, fastest) and v3 (930 KB, slightly more natural), plus a 209 KB WASM engine, all baked into the executable via `include_bytes!`. No Python, Node, or external model files needed.
+- Models: [mesm-tts](https://huggingface.co/mesmertech/mesm-tts) `heart` voice, v4 (578 KB, default, fastest) and v3 (930 KB, slightly more natural), plus a 217 KB relaxed-SIMD WASM engine, all baked into the executable via `include_bytes!`. No Python, Node, or external model files needed.
 - Runtime: Rust + Wasmtime for the `pdn` WASM engine, pure-Rust MP3 encoding (`rump3`), and a Rust port of the misaki-lite/PLX2 G2P frontend.
 - Playback: `mpv` (only external dependency, and only for `play`).
 
